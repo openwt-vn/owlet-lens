@@ -103,6 +103,243 @@ function resolveImport(specifier, fromFile, repoRoot) {
   return null;
 }
 
+/** Directories the Java source-file index never descends into. */
+const INDEX_SKIP_DIRS = new Set([
+  '.git', 'node_modules', 'target', 'build', 'dist', 'out', '.gradle', '.idea', '.venv', 'venv', '__pycache__',
+]);
+const INDEX_MAX_FILES = 300_000;
+
+/**
+ * Added source lines of a patch, without the leading `+`, comment lines removed.
+ * @param {string|null|undefined} patch
+ * @param {string[]} commentPrefixes
+ * @returns {string[]}
+ */
+function addedCodeLines(patch, commentPrefixes) {
+  if (!patch) return [];
+  return patch
+    .split('\n')
+    .filter((l) => l.startsWith('+') && !l.startsWith('+++'))
+    .map((l) => l.slice(1))
+    .filter((l) => {
+      const t = l.trimStart();
+      return !commentPrefixes.some((c) => t.startsWith(c));
+    });
+}
+
+/**
+ * Fully qualified class names imported by the added lines of a Java patch.
+ * A static import keeps the class (the member is dropped). A plain wildcard
+ * import names a package, not a file, so it is skipped.
+ *
+ * @param {string|null|undefined} patch
+ * @returns {string[]}
+ */
+function extractJavaImports(patch) {
+  const seen = new Set();
+  for (const line of addedCodeLines(patch, ['//', '*', '/*'])) {
+    const m = /^\s*import\s+(static\s+)?([\w.]+?)(\.\*)?\s*;/.exec(line);
+    if (!m) continue;
+    const [, isStatic, fqn, wildcard] = m;
+    if (wildcard && !isStatic) continue;
+    const parts = fqn.split('.');
+    seen.add(isStatic && !wildcard ? parts.slice(0, -1).join('.') : fqn);
+  }
+  seen.delete('');
+  return [...seen];
+}
+
+/**
+ * @typedef {{ module: string, level: number, names: string[] }} PythonImport
+ */
+
+/**
+ * Python imports of the added lines. `level` is the number of leading dots of
+ * a relative import. `names` are the imported names of a from-import (a name
+ * may be a submodule).
+ *
+ * @param {string|null|undefined} patch
+ * @returns {PythonImport[]}
+ */
+function extractPythonImports(patch) {
+  /** @type {PythonImport[]} */
+  const out = [];
+  for (const line of addedCodeLines(patch, ['#'])) {
+    const from = /^\s*from\s+(\.*)([\w.]*)\s+import\s+(.*)$/.exec(line);
+    if (from) {
+      const names = from[3]
+        .replace(/#.*$/, '')
+        .replace(/[()]/g, '')
+        .split(',')
+        .map((n) => n.trim().split(/\s+as\s+/)[0].trim())
+        .filter((n) => /^\w+$/.test(n));
+      out.push({ module: from[2], level: from[1].length, names });
+      continue;
+    }
+    const plain = /^\s*import\s+([\w., ]+)/.exec(line);
+    if (plain) {
+      for (const part of plain[1].split(',')) {
+        const mod = part.trim().split(/\s+as\s+/)[0].trim();
+        if (/^[\w.]+$/.test(mod)) out.push({ module: mod, level: 0, names: [] });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Ancestor directories of a repo-relative file, from the repo root down to the
+ * file's own directory. The repo root is the empty string.
+ * @param {string} fromFile
+ * @returns {string[]}
+ */
+function ancestorDirs(fromFile) {
+  const parts = path.posix.dirname(fromFile.replace(/\\/g, '/')).split('/').filter((p) => p && p !== '.');
+  const dirs = [''];
+  for (let i = 1; i <= parts.length; i += 1) dirs.push(parts.slice(0, i).join('/'));
+  return dirs;
+}
+
+/**
+ * Index of the `.java` files in a repo by file name, built once per scan.
+ * @param {string} repoRoot
+ * @returns {Map<string, string[]>}
+ */
+function buildJavaIndex(repoRoot) {
+  /** @type {Map<string, string[]>} */
+  const index = new Map();
+  let visited = 0;
+  /** @param {string} rel */
+  const walk = (rel) => {
+    let entries;
+    try { entries = fs.readdirSync(path.join(repoRoot, rel), { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (visited >= INDEX_MAX_FILES) return;
+      if (e.isDirectory()) {
+        if (!INDEX_SKIP_DIRS.has(e.name)) walk(rel ? `${rel}/${e.name}` : e.name);
+      } else if (e.isFile() && e.name.endsWith('.java')) {
+        visited += 1;
+        const list = index.get(e.name) ?? [];
+        list.push(rel ? `${rel}/${e.name}` : e.name);
+        index.set(e.name, list);
+      }
+    }
+  };
+  walk('');
+  return index;
+}
+
+/**
+ * Pick the best of several same-named candidates: production code first, then
+ * the shortest path, then alphabetical order, so the choice is stable.
+ * @param {string[]} candidates
+ * @returns {string}
+ */
+function preferMainSource(candidates) {
+  const score = (/** @type {string} */ p) => (/(^|\/)src\/main\//.test(p) ? 0 : /(^|\/)(src\/)?tests?\//.test(p) ? 2 : 1);
+  return [...candidates].sort((a, b) => score(a) - score(b) || a.length - b.length || a.localeCompare(b))[0];
+}
+
+/**
+ * Resolve a Java class name to a repo file. Tries the importing file's own
+ * source root first, then a scan of the whole repo by file name. An inner
+ * class such as `a.b.Outer.Inner` resolves to the file of `a.b.Outer`.
+ *
+ * @param {string} fqn
+ * @param {string} fromFile - repo-relative path of the importing file
+ * @param {string} repoRoot
+ * @param {{ index?: Map<string, string[]> | null }} [cache] - lazy file index shared across calls
+ * @returns {string|null}
+ */
+function resolveJavaImport(fqn, fromFile, repoRoot, cache = {}) {
+  const parts = fqn.split('.');
+  const absRoot = path.resolve(repoRoot);
+  for (let n = parts.length; n >= 2; n -= 1) {
+    if (!/^[A-Z]/.test(parts[n - 1])) continue;
+    const rel = `${parts.slice(0, n).join('/')}.java`;
+    for (const dir of ancestorDirs(fromFile)) {
+      const candidate = dir ? `${dir}/${rel}` : rel;
+      const abs = path.join(repoRoot, candidate);
+      if (fs.existsSync(abs) && isInsideRepo(abs, absRoot)) return candidate;
+    }
+    if (!cache.index) cache.index = buildJavaIndex(repoRoot);
+    const hits = (cache.index.get(path.posix.basename(rel)) ?? []).filter((p) => p === rel || p.endsWith(`/${rel}`));
+    if (hits.length > 0) return preferMainSource(hits);
+  }
+  return null;
+}
+
+/**
+ * Resolve one Python import to repo files: the module file or package
+ * `__init__.py`, plus each imported name that is itself a submodule. Relative
+ * imports resolve from the importing file's directory; absolute imports from
+ * every ancestor directory of the importing file (so a `src/` layout works).
+ *
+ * @param {PythonImport} imp
+ * @param {string} fromFile - repo-relative path of the importing file
+ * @param {string} repoRoot
+ * @returns {string[]}
+ */
+function resolvePythonImport(imp, fromFile, repoRoot) {
+  const absRoot = path.resolve(repoRoot);
+  const ancestors = ancestorDirs(fromFile);
+  let bases;
+  if (imp.level > 0) {
+    const up = ancestors.length - imp.level;
+    bases = up >= 0 ? [ancestors[up]] : [];
+  } else {
+    bases = [...ancestors].reverse();
+  }
+  const modPath = imp.module ? imp.module.replace(/\./g, '/') : '';
+  const exists = (/** @type {string} */ rel) => {
+    const abs = path.join(repoRoot, rel);
+    return fs.existsSync(abs) && fs.statSync(abs).isFile() && isInsideRepo(abs, absRoot);
+  };
+  const join = (/** @type {string[]} */ ...segs) => segs.filter(Boolean).join('/');
+  for (const base of bases) {
+    /** @type {string[]} */
+    const found = [];
+    if (modPath) {
+      for (const rel of [join(base, `${modPath}.py`), join(base, modPath, '__init__.py')]) {
+        if (exists(rel)) found.push(rel);
+      }
+    } else if (exists(join(base, '__init__.py'))) {
+      found.push(join(base, '__init__.py'));
+    }
+    for (const name of imp.names) {
+      const rel = join(base, modPath, `${name}.py`);
+      if (exists(rel)) found.push(rel);
+    }
+    if (found.length > 0) return found;
+  }
+  return [];
+}
+
+/**
+ * Repo files that the added lines of one diff file import, by language: Java
+ * and Python by their own import syntax, everything else by the JS/TS
+ * relative-import rules.
+ *
+ * @param {{ path: string, patch?: string }} d
+ * @param {string} repoRoot
+ * @param {{ index?: Map<string, string[]> | null }} cache
+ * @returns {string[]}
+ */
+function resolveDiffImports(d, repoRoot, cache) {
+  const ext = path.extname(d.path).toLowerCase();
+  if (ext === '.java') {
+    return extractJavaImports(d.patch)
+      .map((fqn) => resolveJavaImport(fqn, d.path, repoRoot, cache))
+      .filter((r) => r !== null);
+  }
+  if (ext === '.py') {
+    return extractPythonImports(d.patch).flatMap((imp) => resolvePythonImport(imp, d.path, repoRoot));
+  }
+  return extractImportPaths(d.patch)
+    .map((spec) => resolveImport(spec, d.path, repoRoot))
+    .filter((r) => r !== null);
+}
+
 /**
  * For a set of diff files, extract imports from their patches, resolve to
  * repo files, read content, and return as context entries. Deduplicates and
@@ -136,11 +373,11 @@ function traceImports(diffs, repoRoot, opts = {}) {
   const excluded = [];
   let totalRedacted = 0;
 
+  /** @type {{ index?: Map<string, string[]> | null }} */
+  const cache = {};
   for (const d of diffs) {
-    const specifiers = extractImportPaths(d.patch);
-    for (const spec of specifiers) {
-      const resolved = resolveImport(spec, d.path, repoRoot);
-      if (!resolved || changedPaths.has(resolved) || seen.has(resolved)) continue;
+    for (const resolved of resolveDiffImports(d, repoRoot, cache)) {
+      if (changedPaths.has(resolved) || seen.has(resolved)) continue;
       seen.add(resolved);
 
       if (isExcluded && isExcluded(resolved)) {
@@ -211,4 +448,13 @@ function resolveInDiffSet(base, diffPaths) {
   return null;
 }
 
-module.exports = { extractImportPaths, resolveImport, traceImports, buildImportGraph };
+module.exports = {
+  extractImportPaths,
+  resolveImport,
+  traceImports,
+  buildImportGraph,
+  extractJavaImports,
+  extractPythonImports,
+  resolveJavaImport,
+  resolvePythonImport,
+};
