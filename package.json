@@ -1,6 +1,6 @@
 {
   "name": "@openwt-vn/owlet-lens",
-  "version": "1.8.2",
+  "version": "1.9.0",
   "license": "Apache-2.0",
   "description": "Owlet Lens: AI code review for pull requests on GitHub, GitLab, Bitbucket Cloud and Azure DevOps",
   "bin": {
