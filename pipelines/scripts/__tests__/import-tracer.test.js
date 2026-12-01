@@ -278,3 +278,146 @@ test('buildImportGraph returns empty map when no relative imports', () => {
   const graph = buildImportGraph(diffs);
   assert.equal(graph.size, 0);
 });
+
+// ---- Java and Python imports ----
+
+const {
+  extractJavaImports,
+  extractPythonImports,
+  resolveJavaImport,
+  resolvePythonImport,
+} = require('../lib/import-tracer.js');
+
+function mkRepo(files) {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'imp-trace-'));
+  for (const [rel, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(tmp, rel)), { recursive: true });
+    fs.writeFileSync(path.join(tmp, rel), body);
+  }
+  return tmp;
+}
+
+test('extractJavaImports reads added imports, static imports and skips wildcards', () => {
+  const patch = [
+    '+import org.keycloak.models.ClientModel;',
+    '+import static org.keycloak.util.Strings.isEmpty;',
+    '+import static org.keycloak.util.Constants.*;',
+    '+import java.util.*;',
+    '-import org.keycloak.old.Gone;',
+    '+// import org.keycloak.commented.Out;',
+  ].join('\n');
+  const result = extractJavaImports(patch);
+  assert.ok(result.includes('org.keycloak.models.ClientModel'));
+  assert.ok(result.includes('org.keycloak.util.Strings'), 'static member is dropped');
+  assert.ok(result.includes('org.keycloak.util.Constants'), 'static wildcard keeps the class');
+  assert.ok(!result.some((s) => s.startsWith('java.util')), 'plain wildcard is skipped');
+  assert.ok(!result.includes('org.keycloak.old.Gone'));
+  assert.ok(!result.includes('org.keycloak.commented.Out'));
+});
+
+test('extractJavaImports returns empty for null', () => {
+  assert.deepEqual(extractJavaImports(null), []);
+});
+
+test('resolveJavaImport finds a class in the same source root', () => {
+  const tmp = mkRepo({
+    'services/src/main/java/org/keycloak/models/ClientModel.java': 'class ClientModel {}',
+  });
+  const r = resolveJavaImport('org.keycloak.models.ClientModel', 'services/src/main/java/org/keycloak/a/B.java', tmp);
+  assert.equal(r, 'services/src/main/java/org/keycloak/models/ClientModel.java');
+  fs.rmSync(tmp, { recursive: true });
+});
+
+test('resolveJavaImport finds a class in another module, preferring src/main', () => {
+  const tmp = mkRepo({
+    'server-spi/src/main/java/org/keycloak/models/RealmModel.java': 'interface RealmModel {}',
+    'server-spi/src/test/java/org/keycloak/models/RealmModel.java': 'class T {}',
+    'services/src/main/java/org/keycloak/a/B.java': 'class B {}',
+  });
+  const r = resolveJavaImport('org.keycloak.models.RealmModel', 'services/src/main/java/org/keycloak/a/B.java', tmp);
+  assert.equal(r, 'server-spi/src/main/java/org/keycloak/models/RealmModel.java');
+  fs.rmSync(tmp, { recursive: true });
+});
+
+test('resolveJavaImport resolves an inner class to its outer file and ignores JDK imports', () => {
+  const tmp = mkRepo({ 'src/main/java/org/x/Outer.java': 'class Outer { class Inner {} }' });
+  assert.equal(resolveJavaImport('org.x.Outer.Inner', 'src/main/java/org/x/A.java', tmp), 'src/main/java/org/x/Outer.java');
+  assert.equal(resolveJavaImport('java.util.List', 'src/main/java/org/x/A.java', tmp), null);
+  fs.rmSync(tmp, { recursive: true });
+});
+
+test('extractPythonImports reads from-imports, plain imports and relative imports', () => {
+  const patch = [
+    '+from sentry.models.group import Group, GroupStatus as GS',
+    '+import sentry.utils.json',
+    '+from .helpers import thing',
+    '+from . import sibling',
+    '+from ..core import (',
+    '-from sentry.old import gone',
+    '+# from sentry.commented import out',
+  ].join('\n');
+  const r = extractPythonImports(patch);
+  const find = (m, lvl) => r.find((x) => x.module === m && x.level === lvl);
+  assert.deepEqual(find('sentry.models.group', 0).names, ['Group', 'GroupStatus']);
+  assert.ok(find('sentry.utils.json', 0));
+  assert.deepEqual(find('helpers', 1).names, ['thing']);
+  assert.deepEqual(find('', 1).names, ['sibling']);
+  assert.ok(find('core', 2));
+  assert.ok(!r.some((x) => x.module === 'sentry.old'));
+  assert.ok(!r.some((x) => x.module === 'sentry.commented'));
+});
+
+test('resolvePythonImport resolves absolute modules under a src root and packages', () => {
+  const tmp = mkRepo({
+    'src/sentry/models/group.py': 'class Group: pass',
+    'src/sentry/utils/__init__.py': '',
+    'src/sentry/utils/json.py': 'def dumps(): pass',
+    'src/sentry/api/endpoint.py': 'x = 1',
+  });
+  const from = 'src/sentry/api/endpoint.py';
+  assert.deepEqual(resolvePythonImport({ module: 'sentry.models.group', level: 0, names: ['Group'] }, from, tmp), [
+    'src/sentry/models/group.py',
+  ]);
+  const pkg = resolvePythonImport({ module: 'sentry.utils', level: 0, names: ['json'] }, from, tmp);
+  assert.ok(pkg.includes('src/sentry/utils/__init__.py'));
+  assert.ok(pkg.includes('src/sentry/utils/json.py'), 'imported submodule is included');
+  fs.rmSync(tmp, { recursive: true });
+});
+
+test('resolvePythonImport resolves relative imports and ignores stdlib', () => {
+  const tmp = mkRepo({
+    'pkg/a/main.py': '',
+    'pkg/a/helpers.py': '',
+    'pkg/core.py': '',
+  });
+  assert.deepEqual(resolvePythonImport({ module: 'helpers', level: 1, names: ['t'] }, 'pkg/a/main.py', tmp), ['pkg/a/helpers.py']);
+  assert.deepEqual(resolvePythonImport({ module: 'core', level: 2, names: [] }, 'pkg/a/main.py', tmp), ['pkg/core.py']);
+  assert.deepEqual(resolvePythonImport({ module: 'os.path', level: 0, names: [] }, 'pkg/a/main.py', tmp), []);
+  fs.rmSync(tmp, { recursive: true });
+});
+
+test('traceImports follows Java and Python imports, skips files already in the diff', () => {
+  const tmp = mkRepo({
+    'm/src/main/java/org/k/Perm.java': 'class Perm { void check() {} }',
+    'm/src/main/java/org/k/Diffed.java': 'class Diffed {}',
+    'm/src/main/java/org/k/Client.java': 'class Client {}',
+    'app/models.py': 'class Model: pass',
+    'app/views.py': '',
+  });
+  const diffs = [
+    { path: 'm/src/main/java/org/k/Client.java', patch: '+import org.k.Perm;\n+import org.k.Diffed;' },
+    { path: 'm/src/main/java/org/k/Diffed.java', patch: '+// changed' },
+    { path: 'app/views.py', patch: '+from app.models import Model' },
+  ];
+  const { imports } = traceImports(diffs, tmp);
+  const paths = imports.map((i) => i.path).sort();
+  assert.deepEqual(paths, ['app/models.py', 'm/src/main/java/org/k/Perm.java']);
+  fs.rmSync(tmp, { recursive: true });
+});
+
+test('traceImports keeps JS behaviour for TS files', () => {
+  const tmp = mkRepo({ 'src/util.ts': 'export const a = 1', 'src/main.ts': '' });
+  const { imports } = traceImports([{ path: 'src/main.ts', patch: "+import { a } from './util';" }], tmp);
+  assert.deepEqual(imports.map((i) => i.path), ['src/util.ts']);
+  fs.rmSync(tmp, { recursive: true });
+});
