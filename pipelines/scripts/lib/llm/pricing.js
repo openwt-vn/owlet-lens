@@ -6,6 +6,9 @@ const BUILTIN = Object.freeze({
     'claude-opus-4-7':           Object.freeze({ inputPerMTok: 5, outputPerMTok: 25 }),
     'claude-sonnet-4-6':         Object.freeze({ inputPerMTok: 3, outputPerMTok: 15 }),
     'claude-haiku-4-5-20251001': Object.freeze({ inputPerMTok: 1, outputPerMTok: 5 }),
+    // Claude 5.6 rates are the same as the 5.5 rates below.
+    'claude-opus-5-6':           Object.freeze({ inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.20 }),
+    'claude-sonnet-5-6':         Object.freeze({ inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.10 }),
     // Claude 5.5 rates read 2026-10-23 from
     // https://platform.claude.com/docs/en/about-claude/pricing. Opus and Sonnet
     // 5.5 bill cache reads at 0.05x input, so they carry an explicit rate.
