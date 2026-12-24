@@ -103,11 +103,11 @@ test('anthropic: forwards tools + tool_choice when opts supply them', async (t) 
   assert.equal(r.text, JSON.stringify({ findings: [{ file: 'a', line: 1 }] }));
 });
 
-// Claude Opus 5.5, Sonnet 5.5, Fable 5.1 and Mythos 5.1 return a 400 for a
+// Claude Opus 5.6 and 5.5, Sonnet 5.6 and 5.5, Fable 5.1 and Mythos 5.1 return a 400 for a
 // forced tool_choice ("tool_choice: type \"tool\" and \"any\" are not
 // supported for this model."). The provider downgrades to `auto` and names the
 // tool in an extra system block instead.
-for (const model of ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-mythos-5-1']) {
+for (const model of ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-fable-5-1', 'claude-mythos-5-1']) {
   for (const forced of [{ type: 'tool', name: 'submit_findings' }, { type: 'any' }]) {
     test(`anthropic: ${model} downgrades tool_choice ${forced.type} to auto`, async (t) => {
       const orig = globalThis.fetch;

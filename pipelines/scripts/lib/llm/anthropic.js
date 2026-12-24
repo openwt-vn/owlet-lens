@@ -18,6 +18,8 @@ const MAX_OUTPUT_TOKENS = 32_000;
 // "tool_choice: type \"tool\" and \"any\" are not supported for this model."
 // For them the provider sends `auto` and names the tool in the system prompt.
 const NO_FORCED_TOOL_CHOICE_MODELS = Object.freeze([
+  'claude-opus-5-6',
+  'claude-sonnet-5-6',
   'claude-opus-5-5',
   'claude-sonnet-5-5',
   'claude-fable-5-1',

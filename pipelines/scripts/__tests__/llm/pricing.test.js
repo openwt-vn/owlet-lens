@@ -96,6 +96,13 @@ test('resolvePricing: built-in Claude 5.5 models', () => {
     { inputPerMTok: 0.10, outputPerMTok: 0.50, longContext: { thresholdTokens: 100_000, multiplier: 5 } });
 });
 
+test('resolvePricing: Claude 5.6 models have built-in rates', () => {
+  assert.deepEqual(resolvePricing('anthropic', 'claude-opus-5-6', {}),
+    { inputPerMTok: 4, outputPerMTok: 20, cacheReadPerMTok: 0.20 });
+  assert.deepEqual(resolvePricing('anthropic', 'claude-sonnet-5-6', {}),
+    { inputPerMTok: 2, outputPerMTok: 10, cacheReadPerMTok: 0.10 });
+});
+
 test('calculateCost: claude-opus-5-5 bills cache reads at its own rate, not 0.1x input', () => {
   const c = calculateCost('anthropic', 'claude-opus-5-5', {
     inputTokens: 1_000_000, outputTokens: 1_000_000,
